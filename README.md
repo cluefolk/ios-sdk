@@ -19,7 +19,7 @@ In Xcode choose **File → Add Package Dependencies…**, enter `https://github.
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/cluefolk/ios-sdk", from: "0.3.2"),
+    .package(url: "https://github.com/cluefolk/ios-sdk", from: "0.4.0"),
 ],
 targets: [
     .target(name: "YourGame", dependencies: [.product(name: "Cluefolk", package: "ios-sdk")]),
@@ -42,16 +42,22 @@ support.eventListener = supportListener // Optional: readiness, unread count, er
 try support.initialize(CluefolkOptions(projectId: "YOUR_PROJECT_ID"))
 ```
 
-`initialize` returns at once and reads saved credentials in the background. When it is done, `support.isReady` is `true` and the listener receives `onCluefolkReady()`. Then a support button opens the chat:
+`initialize` returns at once and reads saved credentials in the background. When it is done, `support.isReady` is `true` and the listener receives `onCluefolkReady()`. Then a support button opens support:
 
 ```swift
-support.open(from: viewController)                // The support home screen.
-support.openConversation("", from: viewController) // Straight to the player's current chat.
+support.open(from: viewController)     // The support home screen.
+support.openChat(from: viewController) // Straight to the player's chat.
+
+// From a purchase screen: a new conversation starts in the "purchase" category
+// with the message box filled in.
+support.openChat(category: "purchase", message: "I didn't get my gems", from: viewController)
 ```
 
-Objective-C: `#import <Cluefolk/Cluefolk-Swift.h>`, then `[CLFCluefolk.shared initialize:[[CLFOptions alloc] initWithProjectId:@"YOUR_PROJECT_ID"] error:&error]` and `[CLFCluefolk.shared openFrom:viewController]`.
+`openChat` shows the player's active conversation, or a new message when there is none. `category` is a category key of your project (lowercase letters, digits and `_`); it applies only to a new conversation. `message` (at most 2,000 characters) fills an empty message box; the player still sends it. Invalid values report `INVALID_ARGUMENT`.
 
-Before the SDK is ready, operations fail with `notReady`; the listener and identity provider can be set earlier.
+Objective-C: `#import <Cluefolk/Cluefolk-Swift.h>`, then `[CLFCluefolk.shared initialize:[[CLFOptions alloc] initWithProjectId:@"YOUR_PROJECT_ID"] error:&error]`, `[CLFCluefolk.shared openFrom:viewController]` and `[CLFCluefolk.shared openChatWithCategory:@"purchase" message:nil from:viewController]` (`nil` for either value).
+
+Before the SDK is ready, calls fail with `CluefolkError.notReady` (listener: `NOT_READY`); the listener and identity provider can be set earlier.
 
 ## Players
 
@@ -77,7 +83,7 @@ support.loginWithIdentity(identityToken) { error in
     // A support error must not fail the game login.
 }
 
-// Optional: let the SDK ask your backend for a fresh token when it needs a new session.
+// Optional: let the SDK ask your backend for a token when the player opens support.
 support.setIdentityTokenProvider { completion in
     game.fetchCluefolkIdentity(completion: completion) // (String?, NSError?) -> Void
 }
@@ -86,7 +92,15 @@ support.setIdentityTokenProvider { completion in
 support.logout()
 ```
 
-Sessions last 30 days and extend with use. If your backend cannot provide a token, support still opens anonymously and the listener receives the non-fatal `IDENTITY_UNAVAILABLE`. If the project requires sign-in, anonymous sessions fail with `IDENTITY_REQUIRED`.
+`loginWithIdentity` creates the verified session first and switches to it only when it is ready; if it fails, the current session stays. Calling it again for the player who is already signed in (the same `sub`) completes at once without a request, so it is safe to call after every game login.
+
+If automatic session recovery selects a different player without a confirmed merge, the SDK closes the open support screen and rejects pending drafts and images from the previous player. Open support again for the new player.
+
+With a provider, `open` and `openChat` ask it once whenever the player is anonymous or has no session yet. A token switches support to the verified player; without one (an error, `nil`, or no answer within 15 seconds) support opens anonymously at once and the listener receives the non-fatal `IDENTITY_UNAVAILABLE`. Without a provider support stays anonymous until `loginWithIdentity`.
+
+Sessions last 30 days and extend with use. If the project requires sign-in, anonymous sessions fail with `IDENTITY_REQUIRED`.
+
+SDK 0.4.0 requires the server's `GET /v1/sdk/sessions/merges` API. A new verified session reads its durable, device-scoped merge receipts before replacing credentials, then journals local moves. Lost login responses and failed history preloads can be retried without losing the sources. Deploy the matching server schema/API before distributing the SDK.
 
 ## Context for the support team
 
@@ -117,23 +131,43 @@ Notifications about support replies go through your game server and your existin
 
 ```swift
 support.handlePush(userInfo)                     // A notification arrived: updates the unread count.
-support.openFromPush(userInfo, from: controller) // The player tapped it.
+support.openFromPush(userInfo, from: controller) // The player tapped it: opens the chat.
 ```
 
 Both return `false` for notifications that are not from Cluefolk. See [Push notifications](https://cluefolk.com/guide/en/#push) for the server side.
 
 ## Events and errors
 
-`CluefolkEventListener` receives `onCluefolkReady`, `onCluefolkOpened`, `onCluefolkClosed`, `onCluefolkUnreadChanged(_:)`, `onCluefolkIdentityTokenRequired(_:)`, `onCluefolkConversationCreated`, `onCluefolkConversationStatusChanged`, `onCluefolkMessageSent` and `onCluefolkError(_:)`. Error codes: `SUPPORT_UNAVAILABLE`, `IDENTITY_UNAVAILABLE`, `IDENTITY_REQUIRED`, `NOT_READY`, `NO_PRESENTING_CONTROLLER`, `INVALID_ARGUMENT`, `INVALID_LANGUAGE`, `WEB_CONTENT_TERMINATED`.
+`CluefolkEventListener` receives `onCluefolkReady`, `onCluefolkOpened`, `onCluefolkClosed`, `onCluefolkUnreadChanged(_:)`, `onCluefolkConversationCreated`, `onCluefolkConversationStatusChanged` (status `new`, `active`, `awaiting_confirmation` or `resolved`), `onCluefolkMessageSent` and `onCluefolkError(_:)`. Error codes: `SUPPORT_UNAVAILABLE`, `IDENTITY_UNAVAILABLE`, `IDENTITY_REQUIRED`, `NOT_READY`, `NO_PRESENTING_CONTROLLER`, `INVALID_ARGUMENT`, `INVALID_LANGUAGE`, `WEB_CONTENT_TERMINATED`.
+
+Calls that throw (`initialize`, `setAttributes`, `unsetAttributes`, `setConversationContext`) and the completions of `loginWithIdentity` and `getUnreadCount` report a `CluefolkError`, or a `URLError` for network failures:
+
+| `CluefolkError` | Code | Meaning |
+|---|---|---|
+| `invalidConfiguration` | 1 | `initialize` got an empty project ID or an API URL that is not plain HTTPS, or was called twice without `shutdown()` |
+| `invalidArgument` | 2 | Attributes or context that are not JSON values or exceed the limits |
+| `notReady` | 3 | `initialize` has not finished |
+| `identityRequired` | 4 | The project accepts verified players only and no identity token was available |
+| `requestFailed(status)` | 5 | The Cluefolk server answered with this HTTP status |
+| `invalidResponse` | 6 | The Cluefolk server sent an answer the SDK cannot use |
+| `storageUnavailable` | 7 | The Keychain could not save the session, for example while the device is locked |
+| `accountChanged` | 8 | `logout()`, another sign-in or `shutdown()` happened before the call finished |
+
+Objective-C receives an `NSError` in the domain `com.cluefolk.sdk` with the code above; `requestFailed` carries the HTTP status in `userInfo[@"status"]`.
+
+## Support screen
+
+- Links in team replies open in the system browser (http and https only); the support screen never navigates away.
+- If the support page has not started within 15 seconds of opening, a close button appears so the player can always return to the game.
 
 ## Privacy and security
 
 - HTTPS only. The support page is served by the SDK itself with a strict Content Security Policy; unknown navigation and bridge commands are refused.
-- Credentials live in the Keychain. Images the player sent are kept on the device as encrypted previews, excluded from backups; `logout()` deletes them.
+- Credentials live in the Keychain. Unsent drafts (Keychain) and images the player sent (encrypted previews, excluded from backups) are kept per account. When an anonymous player signs in and the history moves to the account, they move too; `logout()` deletes the current account's copies only.
 - The SDK never stores game access tokens or signing keys.
 
 ## More
 
 - [Cluefolk guide: integrating the game client](https://cluefolk.com/guide/en/#client-integration)
-- [Game server contract](https://cluefolk.com/game-integration.md)
+- [Game server contract](https://cluefolk.com/guide/en/#server-integration)
 - [Changelog](CHANGELOG.md) · [License: MIT](LICENSE)

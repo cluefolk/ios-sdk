@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0 — 2026-12-09
+
+- `openChat(category:message:from:)` (Objective-C `openChatWithCategory:message:from:`) replaces `openConversation(_:from:)`: it opens the player's chat, can preselect the category of a new conversation and fill in the message box. `open(from:)` opens the home screen; `openFromPush` opens the chat.
+- `loginWithIdentity` creates the new session before switching, so a failed sign-in keeps the current session; a repeated call for the signed-in `sub` completes without a request.
+- The identity provider is asked once per `open`/`openChat` while the player is anonymous; without a token support opens anonymously at once. `onCluefolkIdentityTokenRequired` and `completeIdentityToken` are removed.
+- When anonymous history moves to a signed-in account, unsent drafts and image copies move with it; `logout()` deletes only the current account's local data.
+- Links in team replies open in the system browser (http and https only).
+- A native close button appears if the support page has not started within 15 seconds.
+- `CluefolkError` is public, with stable Objective-C error codes in the `com.cluefolk.sdk` domain; non-JSON attributes or context throw `invalidArgument` instead of crashing.
+- Conversation statuses are `new`, `active`, `awaiting_confirmation` and `resolved` (bridge protocol 3).
+- Recover local data transfers using device-bound server receipts, and discard pending replies from a previous player after a switch.
+
 ## 0.3.2 — 2026-11-03
 
 - Validate appearance values and embedded images before parsing or WebView decoding; reject excessive dimensions and pixel counts.

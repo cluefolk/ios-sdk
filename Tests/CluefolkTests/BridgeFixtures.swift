@@ -1,11 +1,11 @@
-// Generated from bridge.schema.json, the Cluefolk bridge contract (sha256 590b0e97b6a5fad00d8d5730b414546200e1fcce768f7adeb4ad3ef7ed901820). Do not edit.
+// Generated from bridge.schema.json, the Cluefolk bridge contract (sha256 607c626991002d8181d11f4cd5aa9ea94e052b6148ed28e9e7d343f239107bb4). Do not edit.
 
 enum BridgeFixtures {
     static let all: [String: String] = [
         "native.authRequired.json": #"""
 {
   "protocol": "cluefolk",
-  "version": 2,
+  "version": 3,
   "requestId": "00000000-0000-4000-8000-000000000001",
   "type": "native.authRequired",
   "payload": {}
@@ -14,7 +14,7 @@ enum BridgeFixtures {
         "native.close.json": #"""
 {
   "protocol": "cluefolk",
-  "version": 2,
+  "version": 3,
   "requestId": "00000000-0000-4000-8000-000000000001",
   "type": "native.close",
   "payload": {}
@@ -23,7 +23,7 @@ enum BridgeFixtures {
         "native.conversationCreated.json": #"""
 {
   "protocol": "cluefolk",
-  "version": 2,
+  "version": 3,
   "requestId": "00000000-0000-4000-8000-000000000001",
   "type": "native.conversationCreated",
   "payload": {
@@ -34,7 +34,7 @@ enum BridgeFixtures {
         "native.conversationStatusChanged.json": #"""
 {
   "protocol": "cluefolk",
-  "version": 2,
+  "version": 3,
   "requestId": "00000000-0000-4000-8000-000000000001",
   "type": "native.conversationStatusChanged",
   "payload": {
@@ -46,7 +46,7 @@ enum BridgeFixtures {
         "native.draftGet.json": #"""
 {
   "protocol": "cluefolk",
-  "version": 2,
+  "version": 3,
   "requestId": "00000000-0000-4000-8000-000000000001",
   "type": "native.draftGet",
   "payload": {
@@ -57,7 +57,7 @@ enum BridgeFixtures {
         "native.draftPut.json": #"""
 {
   "protocol": "cluefolk",
-  "version": 2,
+  "version": 3,
   "requestId": "00000000-0000-4000-8000-000000000001",
   "type": "native.draftPut",
   "payload": {
@@ -69,7 +69,13 @@ enum BridgeFixtures {
       "version": 0,
       "visibility": "public",
       "mentions": [],
-      "dirty": true
+      "dirty": true,
+      "origins": [
+        {
+          "conversationId": "00000000-0000-4000-8000-000000000003",
+          "clientId": "c3f9"
+        }
+      ]
     }
   }
 }
@@ -77,7 +83,7 @@ enum BridgeFixtures {
         "native.historyPage.json": #"""
 {
   "protocol": "cluefolk",
-  "version": 2,
+  "version": 3,
   "requestId": "00000000-0000-4000-8000-000000000001",
   "type": "native.historyPage",
   "payload": {
@@ -89,7 +95,7 @@ enum BridgeFixtures {
         "native.imageGet.json": #"""
 {
   "protocol": "cluefolk",
-  "version": 2,
+  "version": 3,
   "requestId": "00000000-0000-4000-8000-000000000001",
   "type": "native.imageGet",
   "payload": {
@@ -100,7 +106,7 @@ enum BridgeFixtures {
         "native.imagePut.json": #"""
 {
   "protocol": "cluefolk",
-  "version": 2,
+  "version": 3,
   "requestId": "00000000-0000-4000-8000-000000000001",
   "type": "native.imagePut",
   "payload": {
@@ -112,7 +118,7 @@ enum BridgeFixtures {
         "native.messageSent.json": #"""
 {
   "protocol": "cluefolk",
-  "version": 2,
+  "version": 3,
   "requestId": "00000000-0000-4000-8000-000000000001",
   "type": "native.messageSent",
   "payload": {
@@ -121,10 +127,21 @@ enum BridgeFixtures {
   }
 }
 """#,
+        "native.openUrl.json": #"""
+{
+  "protocol": "cluefolk",
+  "version": 3,
+  "requestId": "00000000-0000-4000-8000-000000000001",
+  "type": "native.openUrl",
+  "payload": {
+    "url": "https://example.com/help"
+  }
+}
+"""#,
         "native.ready.json": #"""
 {
   "protocol": "cluefolk",
-  "version": 2,
+  "version": 3,
   "requestId": "00000000-0000-4000-8000-000000000001",
   "type": "native.ready",
   "payload": {}
@@ -133,7 +150,7 @@ enum BridgeFixtures {
         "native.unreadCountChanged.json": #"""
 {
   "protocol": "cluefolk",
-  "version": 2,
+  "version": 3,
   "requestId": "00000000-0000-4000-8000-000000000001",
   "type": "native.unreadCountChanged",
   "payload": {
@@ -144,7 +161,7 @@ enum BridgeFixtures {
         "sdk.ack.json": #"""
 {
   "protocol": "cluefolk",
-  "version": 2,
+  "version": 3,
   "requestId": "00000000-0000-4000-8000-000000000001",
   "type": "sdk.ack",
   "payload": {}
@@ -153,7 +170,7 @@ enum BridgeFixtures {
         "sdk.bootstrap.json": #"""
 {
   "protocol": "cluefolk",
-  "version": 2,
+  "version": 3,
   "requestId": "00000000-0000-4000-8000-000000000001",
   "type": "sdk.bootstrap",
   "payload": {
@@ -170,8 +187,9 @@ enum BridgeFixtures {
     "logo": null,
     "language": "en-US",
     "navigation": {
-      "screen": "conversation",
-      "id": ""
+      "screen": "chat",
+      "category": "purchase",
+      "message": "I didn't get my gems"
     },
     "unreadCount": 0,
     "eventCursor": "12345:0",
@@ -188,7 +206,7 @@ enum BridgeFixtures {
         "sdk.error.json": #"""
 {
   "protocol": "cluefolk",
-  "version": 2,
+  "version": 3,
   "requestId": "00000000-0000-4000-8000-000000000001",
   "type": "sdk.error",
   "payload": {

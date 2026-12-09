@@ -31,7 +31,12 @@ final class SecureImageStoreTests: XCTestCase {
   private func id(_ number: Int) -> String { String(format: "00000000-0000-4000-8000-%012x", number) }
 
   private func file(_ namespace: String, _ id: String) -> URL {
-    directory.appendingPathComponent(SecureImageStore.fileName(namespace: namespace, id: id))
+    directory.appendingPathComponent(SecureImageStore.relativePath(namespace: namespace, id: id))
+  }
+
+  private func copies() throws -> [String] {
+    guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
+    return try FileManager.default.subpathsOfDirectory(atPath: directory.path).filter { $0.contains("/") }
   }
 
   private func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
@@ -46,9 +51,9 @@ final class SecureImageStoreTests: XCTestCase {
     XCTAssertNil(missing)
 
     let path = file("p/https://a/player", id(1))
-    let expectedName = SHA256.hash(data: Data(("p/https://a/player/" + id(1)).utf8))
-      .map { String(format: "%02x", $0) }.joined()
-    XCTAssertEqual(path.lastPathComponent, expectedName)
+    let folder = SHA256.hash(data: Data("p/https://a/player".utf8)).map { String(format: "%02x", $0) }.joined()
+    XCTAssertEqual(path.path, directory.appendingPathComponent(folder + "/" + id(1)).path)
+    XCTAssertTrue(exists(path))
     let sealed = try Data(contentsOf: path)
     XCTAssertEqual(sealed.count, image.count + 28)
     XCTAssertNil(sealed.range(of: image.prefix(64)), "the copy is stored in plaintext")
@@ -70,6 +75,7 @@ final class SecureImageStoreTests: XCTestCase {
     // A copy moved under another account or ID fails authentication and is deleted.
     for (namespace, target) in [("p/https://a/bob", id(1)), ("p/https://a/alice", id(2))] {
       let moved = file(namespace, target)
+      try FileManager.default.createDirectory(at: moved.deletingLastPathComponent(), withIntermediateDirectories: true)
       try FileManager.default.copyItem(at: file("p/https://a/alice", id(1)), to: moved)
       let read = try await store.read(namespace: namespace, id: target)
       XCTAssertNil(read)
@@ -142,7 +148,7 @@ final class SecureImageStoreTests: XCTestCase {
         [.modificationDate: start.addingTimeInterval(Double(number))], ofItemAtPath: file("ns", id(number)).path)
     }
     try await store.write(namespace: "ns", id: id(200), data: jpeg(200))
-    var names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+    var names = try copies()
     XCTAssertEqual(names.count, 200)
     XCTAssertFalse(exists(file("ns", id(0))))
     let oldest = try await store.read(namespace: "ns", id: id(0))
@@ -153,27 +159,79 @@ final class SecureImageStoreTests: XCTestCase {
     }
 
     try await store.write(namespace: "other", id: id(1), data: jpeg())
-    names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+    names = try copies()
     XCTAssertEqual(names.count, 200)
     XCTAssertFalse(exists(file("ns", id(1))))
     XCTAssertTrue(exists(file("other", id(1))))
   }
 
-  func testClear() async throws {
+  /// logout() deletes only the current account's copies.
+  func testClearOneAccount() async throws {
     let store = makeStore()
     try await store.write(namespace: "a", id: id(1), data: jpeg())
-    try await store.write(namespace: "b", id: id(2), data: jpeg())
-    try await store.clear()
+    try await store.write(namespace: "a", id: id(3), data: jpeg(3))
+    try await store.write(namespace: "b", id: id(2), data: jpeg(2))
+    try await store.clear(namespace: "a")
     let first = try await store.read(namespace: "a", id: id(1))
-    let second = try await store.read(namespace: "b", id: id(2))
+    let third = try await store.read(namespace: "a", id: id(3))
+    let other = try await store.read(namespace: "b", id: id(2))
     XCTAssertNil(first)
-    XCTAssertNil(second)
-    XCTAssertFalse(exists(directory))
-    try await store.clear()
+    XCTAssertNil(third)
+    XCTAssertEqual(other, jpeg(2))
+    XCTAssertFalse(exists(file("a", id(1)).deletingLastPathComponent()))
+    try await store.clear(namespace: "a")
+    try await store.clear(namespace: "never")
     try await store.write(namespace: "a", id: id(1), data: jpeg())
     let again = try await store.read(namespace: "a", id: id(1))
     XCTAssertEqual(again, jpeg())
     XCTAssertEqual(try directory.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+  }
+
+  /// A merge moves the anonymous player's copies to the verified player, sealed for the new account.
+  func testMoveRebindsCopiesToTheNewAccount() async throws {
+    let store = makeStore()
+    try await store.write(namespace: "p/https://a/anonymous", id: id(1), data: jpeg(1))
+    try await store.write(namespace: "p/https://a/anonymous", id: id(2), data: jpeg(2))
+    try await store.write(namespace: "p/https://a/verified", id: id(3), data: jpeg(3))
+    try await store.write(namespace: "p/https://a/someone", id: id(4), data: jpeg(4))
+    let age = Date().addingTimeInterval(-600)
+    try FileManager.default.setAttributes([.modificationDate: age], ofItemAtPath: file("p/https://a/anonymous", id(1)).path)
+
+    try await store.move(from: "p/https://a/anonymous", to: "p/https://a/verified")
+    for (number, namespace) in [(1, "p/https://a/verified"), (2, "p/https://a/verified"), (3, "p/https://a/verified"), (4, "p/https://a/someone")] {
+      let copy = try await store.read(namespace: namespace, id: id(number))
+      XCTAssertEqual(copy, jpeg(number), "copy \(number)")
+    }
+    let left = try await store.read(namespace: "p/https://a/anonymous", id: id(1))
+    XCTAssertNil(left)
+    XCTAssertFalse(exists(file("p/https://a/anonymous", id(1)).deletingLastPathComponent()))
+    let modified = try file("p/https://a/verified", id(1)).resourceValues(forKeys: [.contentModificationDateKey])
+    XCTAssertEqual(modified.contentModificationDate?.timeIntervalSince1970 ?? 0, age.timeIntervalSince1970, accuracy: 1)
+
+    // Sealed again: the moved file opens only under the new account.
+    let moved = file("p/https://a/verified", id(2))
+    let back = file("p/https://a/anonymous", id(2))
+    try FileManager.default.createDirectory(at: back.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try FileManager.default.copyItem(at: moved, to: back)
+    let replayed = try await store.read(namespace: "p/https://a/anonymous", id: id(2))
+    XCTAssertNil(replayed)
+
+    // Nothing to move, or the same account: no change.
+    try await store.move(from: "p/https://a/nobody", to: "p/https://a/verified")
+    try await store.move(from: "p/https://a/verified", to: "p/https://a/verified")
+    let kept = try await store.read(namespace: "p/https://a/verified", id: id(3))
+    XCTAssertEqual(kept, jpeg(3))
+  }
+
+  func testRejectsIdsThatAreNotFileNames() async throws {
+    let store = makeStore()
+    for bad in ["../escape", "new", "0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D", id(1) + "\n"] {
+      do {
+        try await store.write(namespace: "ns", id: bad, data: jpeg())
+        XCTFail("stored \(bad)")
+      } catch {}
+    }
+    XCTAssertEqual(try copies(), [])
   }
 
   /// The real key: created on first use, then the same key.
