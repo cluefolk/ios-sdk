@@ -9,21 +9,22 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: {persist-credentials: false}
       - run: xcodebuild -quiet -scheme Cluefolk -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO SWIFT_TREAT_WARNINGS_AS_ERRORS=YES GCC_TREAT_WARNINGS_AS_ERRORS=YES build
-      - name: Boot an available iPhone simulator
+      - name: Boot a fresh iPhone simulator
         id: simulator
         timeout-minutes: 4
         shell: bash
         run: |
           set -euo pipefail
-          simulator_id="$(
+          # Reuse an installed device type and runtime without reusing its data.
+          simulator_template="$(
             xcrun simctl list devices available --json |
-              jq -er '[.devices[][] | select(.name | startswith("iPhone"))][0].udid'
+              jq -er 'first(.devices | to_entries[] | .key as $runtime | .value[]
+                | select((.name | startswith("iPhone")) and .deviceTypeIdentifier)
+                | [$runtime, .deviceTypeIdentifier] | @tsv) // error("No available iPhone simulator")'
           )"
-          simulator_state="$(xcrun simctl list devices available --json |
-            jq -er --arg id "$simulator_id" '.devices[][] | select(.udid == $id) | .state')"
-          if [ "$simulator_state" != Booted ]; then
-            xcrun simctl boot "$simulator_id"
-          fi
+          IFS=$'\t' read -r runtime device_type <<< "$simulator_template"
+          simulator_id="$(xcrun simctl create 'Cluefolk CI' "$device_type" "$runtime")"
+          xcrun simctl boot "$simulator_id"
           xcrun simctl bootstatus "$simulator_id" -b
           echo "id=$simulator_id" >> "$GITHUB_OUTPUT"
           echo "arch=$(uname -m)" >> "$GITHUB_OUTPUT"
