@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 import CryptoKit
 import Darwin
 import Security
@@ -44,7 +45,8 @@ struct StoredAccount: Codable, Sendable {
 /// `getUnreadCount`). Network failures arrive as `URLError`.
 ///
 /// Objective-C receives them as `NSError` in the domain `com.cluefolk.sdk` with the code
-/// noted on each case; `requestFailed` carries the HTTP status in `userInfo["status"]`.
+/// noted on each case. `userInfo["code"]` contains the SDK error name;
+/// `requestFailed` also carries the HTTP status in `userInfo["status"]`.
 public enum CluefolkError: Error, Equatable, CustomNSError {
   /// Code 1. `initialize` got an empty project ID or an API URL that is not plain HTTPS,
   /// or the SDK is already initialized (call `shutdown()` first).
@@ -66,21 +68,24 @@ public enum CluefolkError: Error, Equatable, CustomNSError {
   case accountChanged
 
   public static var errorDomain: String { "com.cluefolk.sdk" }
-  public var errorCode: Int {
+  public var errorCode: Int { codes.number }
+  var sdkCode: String { codes.name }
+
+  private var codes: (number: Int, name: String) {
     switch self {
-    case .invalidConfiguration: return 1
-    case .invalidArgument: return 2
-    case .notReady: return 3
-    case .identityRequired: return 4
-    case .requestFailed: return 5
-    case .invalidResponse: return 6
-    case .storageUnavailable: return 7
-    case .accountChanged: return 8
+    case .invalidConfiguration: return (1, "INVALID_CONFIGURATION")
+    case .invalidArgument: return (2, "INVALID_ARGUMENT")
+    case .notReady: return (3, "NOT_READY")
+    case .identityRequired: return (4, "IDENTITY_REQUIRED")
+    case .requestFailed(let status): return (5, "HTTP_\(status)")
+    case .invalidResponse: return (6, "INVALID_RESPONSE")
+    case .storageUnavailable: return (7, "STORAGE_UNAVAILABLE")
+    case .accountChanged: return (8, "ACCOUNT_CHANGED")
     }
   }
   public var errorUserInfo: [String: Any] {
-    if case .requestFailed(let status) = self { return ["status": status] }
-    return [:]
+    if case .requestFailed(let status) = self { return ["code": sdkCode, "status": status] }
+    return ["code": sdkCode]
   }
 }
 
@@ -100,7 +105,9 @@ public enum CluefolkError: Error, Equatable, CustomNSError {
     guard let continuation else { return }
     self.continuation = nil
     timeout?.cancel()
-    continuation.resume(returning: token.flatMap { $0.isEmpty ? nil : $0 })
+    continuation.resume(returning: token.flatMap {
+      $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0
+    })
   }
 }
 
@@ -138,11 +145,10 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
 
 @MainActor @objc(CLFCluefolk) public final class Cluefolk: NSObject {
   /// The SDK version, as tagged in the Swift package repository.
-  @objc public nonisolated static let sdkVersion = "0.4.0"
+  @objc public nonisolated static let sdkVersion = "0.4.1"
   nonisolated static let maxResponseBytes = 1_048_576
   /// The server emits at most 100 messages / 220 KB per page. This bounds one
   /// bootstrap snapshot to 12,800 messages and about 28 MB of response JSON.
-  nonisolated static let maxHistoryPages = 128
   @objc public static let shared = Cluefolk()
   @objc public weak var eventListener: CluefolkEventListener? {
     didSet { if isReady { eventListener?.onCluefolkReady() } }
@@ -159,6 +165,7 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
   private var anonymousPlayerId: String?
   private var installSecret: String?
   private var provider: ((@escaping (String?, NSError?) -> Void) -> Void)?
+  private var providerRevision = UUID()
   private var sessionCreation: Task<Void, Error>?
   private var sessionRefreshing = false
   private var generation = UUID()
@@ -192,6 +199,7 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
   }
   private var attributeRevision: Int64 = 0
   private weak var support: SupportController?
+  private var supportOpened = false
   private var opening: UUID?
   /// sdk.bootstrap navigation: {screen: home|chat, category?, message?}.
   var navigation: [String: String] = ["screen": "home"]
@@ -208,7 +216,7 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
   private var unreadRefreshing = false
   private var unreadCount: Int?
   private var unreadObservedAt: TimeInterval?
-  private var historyPages: [[String: Any]] = []
+  private var initialHistory: [String: Any]?
   private var historySyncId = UUID().uuidString
   private var historyEventCursor: String?
   private var pendingPush: [String: Any]?
@@ -302,7 +310,10 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
   /// Without a provider support is anonymous until `loginWithIdentity`. nil removes it.
   @objc public func setIdentityTokenProvider(
     _ provider: ((@escaping (String?, NSError?) -> Void) -> Void)?
-  ) { self.provider = provider }
+  ) {
+    self.provider = provider
+    providerRevision = UUID()
+  }
 
   /// Releases callbacks and transient state while preserving the Keychain session.
   @objc public func shutdown() {
@@ -316,7 +327,7 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
     initialization?.cancel()
     initialization = nil
     eventListener = nil
-    provider = nil
+    setIdentityTokenProvider(nil)
     resetAccount(clearCredentials: false)
     lastVerifiedExternalId = nil
     installSecret = nil
@@ -351,7 +362,8 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
       let attempt = signIns.begin()
       task = Task {
         do { try await signIn(jwt, closing: true, attempt: attempt) } catch {
-          if lifetime == currentLifetime, error as? CluefolkError != .accountChanged { emitError(error) }
+          guard lifetime == currentLifetime, signIns.contains(attempt) else { throw CluefolkError.accountChanged }
+          if error as? CluefolkError != .accountChanged { emitError(error) }
           throw error
         }
       }
@@ -393,18 +405,30 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
     guard signIns.contains(attempt) else { throw CluefolkError.accountChanged }
     let expected = generation
     let currentLifetime = lifetime
+    guard let apiURL = options?.apiURL else { throw CluefolkError.notReady }
     let body = try await sessionBody().merging(["identityToken": token]) { $1 }
     guard generation == expected, signIns.contains(attempt) else { throw CluefolkError.accountChanged }
-    var issued = try Self.issuedSession(try await request("/sessions", body: body))
-    do { issued.mergeSources = try await loadLocalMerges(issued.stored, generation: expected) }
-    catch { revoke(issued.stored.token); throw error }
+    var issued = try await issueSession("/sessions", body: body, at: apiURL)
+    do { issued.mergeSources = try await loadLocalMerges(issued.stored, at: apiURL, generation: expected) }
+    catch { revoke(issued.stored.token, at: apiURL); throw error }
     guard lifetime == currentLifetime, generation == expected, signIns.contains(attempt) else {
-      revoke(issued.stored.token)
+      revoke(issued.stored.token, at: apiURL)
       throw CluefolkError.accountChanged
     }
     let previous = session
     try adopt(issued, replacing: previous, newGeneration: true, closing: closing)
     await settle(issued)
+  }
+  private func issueSession(_ path: String, body: [String: Any], at apiURL: URL) async throws -> IssuedSession {
+    let response = try await request(path, body: body, at: apiURL)
+    do {
+      return try Self.issuedSession(response)
+    } catch {
+      if let token = response["sessionToken"] as? String, !token.isEmpty {
+        revoke(token, at: apiURL)
+      }
+      throw error
+    }
   }
   /// Checks a session response from the server.
   nonisolated static func issuedSession(_ result: [String: Any]) throws -> IssuedSession {
@@ -413,26 +437,40 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
       let date = result["sessionExpiresAt"] as? String, let expiresAt = parseDate(date),
       let playerId = result["playerId"] as? String, !playerId.isEmpty,
       let kind = result["playerKind"] as? String, kind == "anonymous" || (kind == "verified" && external != nil),
-      let unread = result["unreadCount"] as? Int,
       let cursor = result["eventCursor"] as? String,
       cursor.range(of: "\\A[0-9]{1,20}:[0-9]{1,19}\\z", options: .regularExpression) != nil
     else { throw CluefolkError.invalidResponse }
+    let unread = try parseUnreadCount(result["unreadCount"])
     let stored = StoredSession(
       token: token, expiresAt: expiresAt, playerId: playerId, kind: kind, externalUserId: external,
       claimedExternalId: result["claimedExternalId"] as? String ?? "")
     return IssuedSession(
       stored: stored, unread: unread, cursor: cursor, merged: result["merged"] as? Bool ?? false,
-      history: result["history"] as? [String: Any])
+      history: completeHistory(result["history"] as? [String: Any]))
+  }
+  /// Only a complete snapshot can seed the message cache.
+  nonisolated static func completeHistory(_ page: [String: Any]?) -> [String: Any]? {
+    guard let page, page["nextCursor"] as? String == "",
+      page["conversations"] is [[String: Any]], page["messages"] is [[String: Any]]
+    else { return nil }
+    return page
+  }
+  nonisolated static func parseUnreadCount(_ value: Any?) throws -> Int {
+    guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+      let count = value as? Int, count >= 0
+    else { throw CluefolkError.invalidResponse }
+    return count
   }
   /// Puts an issued session in use. It throws only before anything changed: when the Keychain
   /// cannot save it, the session is revoked and the previous one stays.
   private func adopt(_ issued: IssuedSession, replacing previous: StoredSession?, newGeneration: Bool, closing: Bool) throws {
+    guard let options else { throw CluefolkError.notReady }
     let stored = issued.stored
     let verified = stored.kind == "verified" ? stored.externalUserId : lastVerifiedExternalId
     do {
       // The server's merge is already committed. Persist its local work before
       // replacing the only saved reference to the anonymous account.
-      if let options, !issued.mergeSources.isEmpty {
+      if !issued.mergeSources.isEmpty {
         guard let storageTransfers else { throw CluefolkError.storageUnavailable }
         for from in issued.mergeSources {
           try storageTransfers.enqueue(source: Self.storageNamespace(options, player: from), target: Self.storageNamespace(options, player: stored.playerId))
@@ -440,7 +478,7 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
       }
       try persist(stored, verified)
     } catch {
-      revoke(stored.token)
+      revoke(stored.token, at: options.apiURL)
       throw error
     }
     let revision = accountData.revision
@@ -456,25 +494,21 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
     session = stored
     if stored.kind == "anonymous" { anonymousPlayerId = stored.playerId }
     lastVerifiedExternalId = verified
-    historyPages = []
+    initialHistory = issued.history
     historySyncId = UUID().uuidString
     historyEventCursor = issued.cursor
     scheduleAttributes()
     syncGamePlayerId()
-    if let previous, previous.token != stored.token { revoke(previous.token) }
+    if let previous, previous.token != stored.token { revoke(previous.token, at: options.apiURL) }
     notifyUnreadChanged(issued.unread)
     if let previousSupport, self.support === previousSupport { closeSupport() }
   }
-  /// After a switch: moves the anonymous player's local data on a merge, then preloads the
-  /// history for the support screen (without it the screen loads the history itself).
+  /// Finish queued local moves before opening support for a pending push.
   private func settle(_ issued: IssuedSession) async {
     guard session?.token == issued.stored.token else { return }
     let expected = generation
     try? await transferWork().value
-    let pages = try? await loadInitialHistory(issued.history, token: issued.stored.token, generation: expected)
     guard generation == expected, session?.token == issued.stored.token else { return }
-    historyPages = pages ?? []
-    historySyncId = UUID().uuidString
     consumePendingPush()
   }
   /// The anonymous player may still own local data after its credential expires.
@@ -538,48 +572,26 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
     storageWork = Task { _ = try? await task.value }
     return task
   }
-  private func revoke(_ token: String) {
-    Task { _ = try? await request("/sessions/logout", token: token) }
+  private func revoke(_ token: String, at apiURL: URL) {
+    Task { _ = try? await request("/sessions/logout", token: token, at: apiURL) }
   }
   /// Receipts outlive the login HTTP response. Every new verified session can
   /// recover them, including after anonymous fallback replaced the old session.
-  private func loadLocalMerges(_ issued: StoredSession, generation expected: UUID) async throws -> [String] {
+  private func loadLocalMerges(_ issued: StoredSession, at apiURL: URL, generation expected: UUID) async throws -> [String] {
     guard issued.kind == "verified" else { return [] }
     var sources: Set<String> = []
     var cursor = ""
     var seen: Set<String> = []
     repeat {
       guard generation == expected else { throw CluefolkError.accountChanged }
-      let page = try LocalMergePage(try await request("/sessions/merges" + (cursor.isEmpty ? "" : "?cursor=" + cursor), method: "GET", token: issued.token))
+      let path = "/sessions/merges" + (cursor.isEmpty ? "" : "?cursor=" + cursor)
+      let page = try LocalMergePage(try await request(path, method: "GET", token: issued.token, at: apiURL))
       guard !page.sources.contains(issued.playerId), page.next.isEmpty || seen.insert(page.next).inserted
       else { throw CluefolkError.invalidResponse }
       sources.formUnion(page.sources)
       cursor = page.next
     } while !cursor.isEmpty
     return sources.sorted()
-  }
-  private func loadInitialHistory(_ first: [String: Any]?, token: String, generation expected: UUID) async throws -> [[String: Any]] {
-    guard var page = first else { return [] }
-    var pages: [[String: Any]] = []
-    var cursors: Set<String> = []
-    while true {
-      guard generation == expected else { throw CluefolkError.accountChanged }
-      let next = try Self.historyNextCursor(page, pageCount: pages.count, cursors: &cursors)
-      pages.append(page)
-      if next.isEmpty { return pages }
-      guard let encoded = next.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)
-      else { throw CluefolkError.invalidResponse }
-      page = try await request("/history?cursor=" + encoded, method: "GET", token: token)
-    }
-  }
-  nonisolated static func historyNextCursor(
-    _ page: [String: Any], pageCount: Int, cursors: inout Set<String>
-  ) throws -> String {
-    guard pageCount < maxHistoryPages, page["conversations"] is [[String: Any]],
-      page["messages"] is [[String: Any]], let next = page["nextCursor"] as? String,
-      next.utf8.count <= 1024, next.isEmpty || cursors.insert(next).inserted
-    else { throw CluefolkError.invalidResponse }
-    return next
   }
   /// A session that is not about to expire.
   private var usableSession: StoredSession? {
@@ -606,10 +618,10 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
     if let login { return try await login.task.value }
     if let sessionCreation { return try await sessionCreation.value }
     if usableSession == nil { return try await ensureSession() }
-    guard let provider, usableSession?.kind != "verified" else { return try await ensureSession() }
+    guard provider != nil, usableSession?.kind != "verified" else { return try await ensureSession() }
     let expected = generation
     let attempt = signIns.begin()
-    if let token = await providerToken(provider), generation == expected {
+    if let token = await providerToken(), generation == expected {
       do { return try await signIn(token, closing: false, attempt: attempt) } catch CluefolkError.accountChanged {
         throw CluefolkError.accountChanged
       } catch {}
@@ -622,17 +634,17 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
   /// (or when the game's backend is down) anonymous.
   private func createSession(generation expected: UUID, attempt: UUID, askProvider: Bool) async throws {
     guard generation == expected, signIns.contains(attempt) else { throw CluefolkError.accountChanged }
+    guard let apiURL = options?.apiURL else { throw CluefolkError.notReady }
     var body = try await sessionBody()
     let previous = session
-    if askProvider, let provider {
-      if let token = await providerToken(provider), generation == expected, signIns.contains(attempt) {
+    if askProvider, provider != nil {
+      if let token = await providerToken(), generation == expected, signIns.contains(attempt) {
         do {
-          var issued = try Self.issuedSession(
-            try await request("/sessions", body: body.merging(["identityToken": token]) { $1 }))
-          do { issued.mergeSources = try await loadLocalMerges(issued.stored, generation: expected) }
-          catch { revoke(issued.stored.token); throw error }
+          var issued = try await issueSession("/sessions", body: body.merging(["identityToken": token]) { $1 }, at: apiURL)
+          do { issued.mergeSources = try await loadLocalMerges(issued.stored, at: apiURL, generation: expected) }
+          catch { revoke(issued.stored.token, at: apiURL); throw error }
           guard generation == expected, signIns.contains(attempt) else {
-            revoke(issued.stored.token)
+            revoke(issued.stored.token, at: apiURL)
             throw CluefolkError.accountChanged
           }
           try adopt(issued, replacing: previous, newGeneration: false, closing: false)
@@ -648,9 +660,9 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
     let claimed = gamePlayerId ?? lastVerifiedExternalId ?? ""
     if !claimed.isEmpty { body["claimedExternalId"] = claimed }
     guard generation == expected, signIns.contains(attempt) else { throw CluefolkError.accountChanged }
-    let issued = try Self.issuedSession(try await request("/sessions/anonymous", body: body))
+    let issued = try await issueSession("/sessions/anonymous", body: body, at: apiURL)
     guard generation == expected, signIns.contains(attempt) else {
-      revoke(issued.stored.token)
+      revoke(issued.stored.token, at: apiURL)
       throw CluefolkError.accountChanged
     }
     try adopt(issued, replacing: previous, newGeneration: false, closing: false)
@@ -658,15 +670,16 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
   }
   /// Asks the game's identity provider once: its token, or nil when it fails, returns none or
   /// does not answer within 15 seconds.
-  private func providerToken(
-    _ provider: @escaping (@escaping (String?, NSError?) -> Void) -> Void
-  ) async -> String? {
-    await withCheckedContinuation { continuation in
+  private func providerToken() async -> String? {
+    guard let provider else { return nil }
+    let revision = providerRevision
+    let token: String? = await withCheckedContinuation { continuation in
       let waiter = IdentityWaiter(continuation)
       provider { token, error in
         Task { @MainActor in waiter.finish(error == nil ? token : nil) }
       }
     }
+    return providerRevision == revision ? token : nil
   }
   /// The install secret identifies this device's anonymous player and survives logout.
   private func sessionBody() async throws -> [String: Any] {
@@ -682,15 +695,16 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
   }
   /// Slides the 30-day native session so support keeps working while the game backend is down.
   private func refreshSession(_ current: StoredSession) {
-    guard !sessionRefreshing else { return }
+    guard !sessionRefreshing, let apiURL = options?.apiURL else { return }
     sessionRefreshing = true
     let expected = generation
     let revision = accountData.revision
     Task {
+      guard generation == expected, accountData.revision == revision else { return }
       var expiresAt: Date?
       var revoked = false
       do {
-        let result = try await request("/sessions/refresh", token: current.token)
+        let result = try await request("/sessions/refresh", token: current.token, at: apiURL)
         expiresAt = (result["sessionExpiresAt"] as? String).flatMap(Self.parseDate)
       } catch CluefolkError.requestFailed(401) { revoked = true } catch {}
       guard generation == expected, accountData.revision == revision else { return }
@@ -749,17 +763,16 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
         // A sign-in that replaces the account, logout and shutdown clear `opening`.
         guard opening == requestId, support == nil, let options else { return }
         opening = nil
-        guard let controller, controller.viewIfLoaded?.window != nil,
-          !controller.isBeingDismissed
+        guard let controller, SupportController.canPresent(from: controller)
         else { eventListener?.onCluefolkError("NO_PRESENTING_CONTROLLER"); return }
         if logo == nil { logo = Self.gameIcon(named: options.logoImageName) }
         let view = SupportController(
           sdk: self, apiURL: options.apiURL,
           game: SupportController.orientations(of: controller, free: freeRotation))
         view.modalPresentationStyle = .fullScreen
+        supportOpened = false
         support = view
         controller.present(view, animated: true)
-        eventListener?.onCluefolkOpened()
       } catch {
         guard opening == requestId else { return }
         opening = nil
@@ -774,17 +787,25 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
   private func closeSupport() {
     opening = nil
     guard let support else { return }
-    self.support = nil
-    support.tearDown()
-    support.dismiss(animated: true)
-    eventListener?.onCluefolkClosed()
+    finishSupport(support, dismiss: true)
   }
   fileprivate func isPresenting(_ view: SupportController) -> Bool { support === view }
+  fileprivate func supportShown(_ view: SupportController) {
+    guard support === view, !supportOpened else { return }
+    supportOpened = true
+    eventListener?.onCluefolkOpened()
+  }
   fileprivate func supportDismissed(_ view: SupportController) {
+    finishSupport(view, dismiss: false)
+  }
+  private func finishSupport(_ view: SupportController, dismiss: Bool) {
     guard support === view else { return }
     support = nil
+    let opened = supportOpened
+    supportOpened = false
     view.tearDown()
-    eventListener?.onCluefolkClosed()
+    if dismiss { view.dismiss(animated: true) }
+    if opened { eventListener?.onCluefolkClosed() }
   }
   fileprivate func supportTerminated(_ view: SupportController) {
     guard support === view else { return }
@@ -821,16 +842,18 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
   /// Brings an existing anonymous session's unverified ID in line with the game's player ID.
   private func syncGamePlayerId() {
     guard isReady, !gamePlayerIdSyncing, let claimed = gamePlayerId, let current = session,
+      let apiURL = options?.apiURL,
       current.kind == "anonymous", current.claimedExternalId != claimed, current.expiresAt > Date()
     else { return }
     gamePlayerIdSyncing = true
     let expected = generation
     let revision = accountData.revision
     Task {
+      guard generation == expected, accountData.revision == revision else { return }
       var failure: Error?
       do {
         let result = try await request(
-          "/players/me", method: "PATCH", token: current.token, body: ["claimedExternalId": claimed])
+          "/players/me", method: "PATCH", token: current.token, body: ["claimedExternalId": claimed], at: apiURL)
         guard generation == expected, accountData.revision == revision else { return }
         if session?.token == current.token {
           session?.claimedExternalId = result["claimedExternalId"] as? String ?? claimed
@@ -960,7 +983,7 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
     scheduleAttributes()
   }
   private func scheduleAttributes(delay: UInt64 = 300_000_000) {
-    guard session != nil, attributeTask == nil,
+    guard session != nil, attributeTask == nil, let apiURL = options?.apiURL,
       activeBatch != nil || !attributes.isEmpty || !unset.isEmpty
     else { return }
     let expected = generation
@@ -1000,7 +1023,7 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
       do {
         _ = try await request(
           batch.path, method: batch.path.hasSuffix("/unset") ? "POST" : "PATCH",
-          token: session.token, body: batch.body)
+          token: session.token, body: batch.body, at: apiURL)
         guard generation == expected, accountData.revision == revision else { return }
         activeBatch = nil
         attributeTask = nil
@@ -1027,7 +1050,7 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
   }
   /// The player's unread replies; on failure 0 and a `CluefolkError` or `URLError`.
   @objc public func getUnreadCount(_ completion: @escaping (Int, NSError?) -> Void) {
-    guard isReady else {
+    guard isReady, let apiURL = options?.apiURL else {
       completion(0, CluefolkError.notReady as NSError)
       return
     }
@@ -1045,9 +1068,10 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
           return
         }
         let revision = accountData.revision
-        let result = try await request("/unread-count", method: "GET", token: session.token)
+        let result = try await request("/unread-count", method: "GET", token: session.token, at: apiURL)
         guard generation == expected, accountData.revision == revision else { throw CluefolkError.accountChanged }
-        if lifetime == currentLifetime { completion(result["count"] as? Int ?? 0, nil) }
+        let count = try Self.parseUnreadCount(result["count"])
+        if lifetime == currentLifetime { completion(count, nil) }
       } catch {
         if lifetime == currentLifetime { completion(0, error as NSError) }
       }
@@ -1057,19 +1081,21 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
   /// device; other accounts' local data stays. The install secret stays too, so the next
   /// anonymous session continues this device's history.
   @objc public func logout() {
-    guard requireReady() else { return }
+    guard requireReady(), let options else { return }
+    let currentLifetime = lifetime
     let previous = session
     pendingPush = nil
     lastVerifiedExternalId = nil
     gamePlayerId = nil
-    if let options, let player = accountData.playerId ?? anonymousPlayerId {
+    var storageError: Error?
+    if let player = accountData.playerId ?? anonymousPlayerId {
       let namespace = Self.storageNamespace(options, player: player)
       do {
         guard let storageTransfers else { throw CluefolkError.storageUnavailable }
         try storageTransfers.purge(namespace)
         _ = transferWork()
       } catch {
-        emitError(error)
+        storageError = error
         storage {
           try? await SecureDraftStore.shared.clear(namespace: namespace)
           try? await SecureImageStore.shared.clear(namespace: namespace)
@@ -1077,7 +1103,8 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
       }
     }
     resetAccount()
-    if let previous { revoke(previous.token) }
+    if let previous { revoke(previous.token, at: options.apiURL) }
+    if let storageError, lifetime == currentLifetime { emitError(storageError) }
   }
   /// Stops the work bound to the current session: a new one (or none) follows.
   private func beginSession() {
@@ -1096,19 +1123,21 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
   }
   private func resetAccount(clearCredentials: Bool = true) {
     beginSession()
+    let resetGeneration = generation
     login = nil
     anonymousPlayerId = nil
     accountData = SessionAccountData()
     session = nil
     unreadRefreshing = false
-    historyPages = []
+    initialHistory = nil
     historySyncId = UUID().uuidString
     historyEventCursor = nil
-    if unreadCount != nil { notifyUnreadChanged(0) }
+    let hadUnread = (unreadCount ?? 0) > 0
     unreadCount = nil
     unreadObservedAt = nil
-    closeSupport()
     if clearCredentials { try? persist(nil, lastVerifiedExternalId) }
+    closeSupport()
+    if hadUnread, generation == resetGeneration { eventListener?.onCluefolkUnreadChanged(0) }
   }
   static func bridgeRequest(_ value: [String: Any]) -> (id: String, type: String, payload: [String: Any])? {
     guard Set(value.keys) == ["protocol", "version", "requestId", "type", "payload"],
@@ -1184,7 +1213,7 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
     var result: [String: Any] = [
       "code": code, "apiBaseUrl": Self.origin(apiURL), "context": combined, "language": language,
       "navigation": navigation, "unreadCount": unreadCount as Any? ?? NSNull(), "historySyncId": historySyncId,
-      "historyPageCount": historyPages.count,
+      "historyPageCount": initialHistory == nil ? 0 : 1,
       "player": [
         "kind": session.kind, "externalUserId": session.externalUserId as Any? ?? NSNull(),
         "claimedExternalId": session.claimedExternalId,
@@ -1208,21 +1237,26 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
       let expected = generation
       switch message.type {
       case BridgeProtocol.nativeReady, BridgeProtocol.nativeAuthRequired:
+        guard let apiURL = options?.apiURL else { throw CluefolkError.notReady }
         if message.type == BridgeProtocol.nativeReady { screen.widgetStarted() }
         try await ensureSession()
-        guard support?.webView === view, let current = session else { throw CluefolkError.accountChanged }
-        do {
-          result = try await request("/sessions/bootstrap", token: current.token)
-        } catch CluefolkError.requestFailed(401) {
-          dropSession(current.token)
-          try await ensureSession()
-          guard support?.webView === view, let renewed = session else { throw CluefolkError.accountChanged }
-          result = try await request("/sessions/bootstrap", token: renewed.token)
-        }
-        guard generation == expected, support?.webView === view, let options, let active = session,
-          let code = result["bootstrapCode"] as? String
+        guard generation == expected, support?.webView === view, var credential = session
         else { throw CluefolkError.accountChanged }
-        result = bootstrapPayload(code: code, apiURL: options.apiURL, session: active)
+        do {
+          result = try await request("/sessions/bootstrap", token: credential.token, at: apiURL)
+        } catch CluefolkError.requestFailed(401) {
+          dropSession(credential.token)
+          try await ensureSession()
+          guard generation == expected, support?.webView === view, let renewed = session
+          else { throw CluefolkError.accountChanged }
+          credential = renewed
+          result = try await request("/sessions/bootstrap", token: credential.token, at: apiURL)
+        }
+        guard generation == expected, support?.webView === view, let active = session, active.token == credential.token
+        else { throw CluefolkError.accountChanged }
+        guard let code = result["bootstrapCode"] as? String, !code.isEmpty
+        else { throw CluefolkError.invalidResponse }
+        result = bootstrapPayload(code: code, apiURL: apiURL, session: active)
         responseType = BridgeProtocol.sdkBootstrap
       case BridgeProtocol.nativeDraftGet, BridgeProtocol.nativeDraftPut:
         guard let options, let player = session?.playerId,
@@ -1261,9 +1295,9 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
       case BridgeProtocol.nativeImagePut, BridgeProtocol.nativeImageGet:
         (responseType, result) = try await image(message.type, payload, from: view, generation: expected)
       case BridgeProtocol.nativeHistoryPage:
-        guard payload["syncId"] as? String == historySyncId, let index = payload["index"] as? Int,
-          historyPages.indices.contains(index) else { throw CluefolkError.invalidResponse }
-        result = historyPages[index]
+        guard payload["syncId"] as? String == historySyncId, payload["index"] as? Int == 0,
+          let initialHistory else { throw CluefolkError.invalidResponse }
+        result = initialHistory
       case BridgeProtocol.nativeClose: close()
       case BridgeProtocol.nativeUnreadCountChanged:
         guard let count = payload["count"] as? Int, count >= 0 else {
@@ -1356,10 +1390,10 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
     return value
   }
   private func request(
-    _ path: String, method: String = "POST", token: String? = nil, body: [String: Any]? = nil
+    _ path: String, method: String = "POST", token: String? = nil, body: [String: Any]? = nil,
+    at apiURL: URL
   ) async throws -> [String: Any] {
-    guard let options else { throw CluefolkError.notReady }
-    guard let url = URL(string: Self.origin(options.apiURL) + "/v1/sdk" + path) else {
+    guard let url = URL(string: Self.origin(apiURL) + "/v1/sdk" + path) else {
       throw CluefolkError.invalidConfiguration
     }
     var request = URLRequest(url: url)
@@ -1391,7 +1425,7 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
       }
       throw CluefolkError.requestFailed(http.statusCode)
     }
-    guard let result = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+    guard let result = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     else { throw CluefolkError.invalidResponse }
     return result
   }
@@ -1408,7 +1442,8 @@ private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
   }
   private func emitError(_ error: Error) { eventListener?.onCluefolkError(Self.errorCode(error)) }
   private static func errorCode(_ error: Error) -> String {
-    if case CluefolkError.identityRequired = error { return "IDENTITY_REQUIRED" }
+    if let error = error as? CluefolkError { return error.sdkCode }
+    if error is URLError { return "NETWORK_UNAVAILABLE" }
     return "SUPPORT_UNAVAILABLE"
   }
   private func requireReady() -> Bool {
@@ -1574,10 +1609,15 @@ final class SupportController: UIViewController, WKNavigationDelegate,
   override func viewDidAppear(_ animated: Bool) {
     super.viewDidAppear(animated)
     startReadyTimer()
+    sdk.supportShown(self)
   }
   override func viewDidDisappear(_ animated: Bool) {
     super.viewDidDisappear(animated)
     if isBeingDismissed || presentingViewController == nil { sdk.supportDismissed(self) }
+  }
+  static func canPresent(from controller: UIViewController) -> Bool {
+    controller.viewIfLoaded?.window != nil && controller.presentedViewController == nil &&
+      !controller.isBeingPresented && !controller.isBeingDismissed
   }
   /// Shows the native close button unless the page sends native.ready in time.
   func startReadyTimer() {

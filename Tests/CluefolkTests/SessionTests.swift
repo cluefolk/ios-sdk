@@ -77,6 +77,37 @@ final class SessionTests: XCTestCase {
     XCTAssertThrowsError(try Cluefolk.issuedSession(badCursor))
   }
 
+  func testUnreadCountDistinguishesZeroFromAnInvalidResponse() throws {
+    XCTAssertEqual(try Cluefolk.parseUnreadCount(0), 0)
+    XCTAssertEqual(try Cluefolk.parseUnreadCount(NSNumber(value: 7.0)), 7)
+    let invalidValues: [Any?] = [nil, NSNull(), "7", true, -1, 1.5, NSNumber(value: UInt64.max)]
+    for invalid in invalidValues {
+      XCTAssertThrowsError(try Cluefolk.parseUnreadCount(invalid)) {
+        XCTAssertEqual($0 as? CluefolkError, .invalidResponse)
+      }
+    }
+    var sessionResponse = response(kind: "anonymous", player: "a", external: nil)
+    sessionResponse["unreadCount"] = true
+    XCTAssertThrowsError(try Cluefolk.issuedSession(sessionResponse))
+  }
+
+  func testOnlyACompleteHistoryPageCanSeedTheWidget() throws {
+    var sessionResponse = response(kind: "verified", player: "v", external: "alice")
+    XCTAssertNotNil(try Cluefolk.issuedSession(sessionResponse).history)
+    let incomplete: [[String: Any]?] = [
+      nil,
+      ["conversations": [], "messages": [], "nextCursor": "next"],
+      ["conversations": [], "messages": [], "nextCursor": NSNull()],
+      ["conversations": [], "messages": [NSNull()], "nextCursor": ""],
+    ]
+    for history in incomplete {
+      sessionResponse["history"] = history
+      let issued = try Cluefolk.issuedSession(sessionResponse)
+      XCTAssertNil(issued.history)
+      XCTAssertEqual(issued.stored.playerId, "v")
+    }
+  }
+
   func testAConfirmedMergeKeepsOnlyTheSourceOwnersValues() throws {
     var merged = try Cluefolk.issuedSession(response(kind: "verified", player: "v", external: "alice", merged: false))
     merged.mergeSources = ["a"] // Durable proof survives a retry whose merged flag is false.
@@ -171,14 +202,17 @@ final class SessionTests: XCTestCase {
   }
 
   func testErrorsAreStableNSErrors() {
-    let codes: [(CluefolkError, Int)] = [
-      (.invalidConfiguration, 1), (.invalidArgument, 2), (.notReady, 3), (.identityRequired, 4),
-      (.requestFailed(503), 5), (.invalidResponse, 6), (.storageUnavailable, 7), (.accountChanged, 8),
+    let codes: [(CluefolkError, Int, String)] = [
+      (.invalidConfiguration, 1, "INVALID_CONFIGURATION"), (.invalidArgument, 2, "INVALID_ARGUMENT"),
+      (.notReady, 3, "NOT_READY"), (.identityRequired, 4, "IDENTITY_REQUIRED"),
+      (.requestFailed(503), 5, "HTTP_503"), (.invalidResponse, 6, "INVALID_RESPONSE"),
+      (.storageUnavailable, 7, "STORAGE_UNAVAILABLE"), (.accountChanged, 8, "ACCOUNT_CHANGED"),
     ]
-    for (error, code) in codes {
+    for (error, code, name) in codes {
       let bridged = error as NSError
       XCTAssertEqual(bridged.domain, "com.cluefolk.sdk")
       XCTAssertEqual(bridged.code, code)
+      XCTAssertEqual(bridged.userInfo["code"] as? String, name)
     }
     XCTAssertEqual((CluefolkError.requestFailed(503) as NSError).userInfo["status"] as? Int, 503)
   }

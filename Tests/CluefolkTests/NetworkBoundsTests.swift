@@ -22,18 +22,4 @@ final class NetworkBoundsTests: XCTestCase {
       XCTFail("Unexpected error: \(error)")
     }
   }
-
-  func testHistoryPageAndCursorLimits() throws {
-    func page(_ next: String) -> [String: Any] {
-      ["conversations": [["id": "conversation"]], "messages": [["id": "message"]], "nextCursor": next]
-    }
-    var cursors: Set<String> = []
-    XCTAssertEqual(try Cluefolk.historyNextCursor(page("next"), pageCount: 0, cursors: &cursors), "next")
-    XCTAssertEqual(try Cluefolk.historyNextCursor(page(""), pageCount: Cluefolk.maxHistoryPages - 1, cursors: &cursors), "")
-    XCTAssertThrowsError(try Cluefolk.historyNextCursor(page("last"), pageCount: Cluefolk.maxHistoryPages, cursors: &cursors))
-    XCTAssertThrowsError(try Cluefolk.historyNextCursor(page("next"), pageCount: 1, cursors: &cursors))
-    XCTAssertThrowsError(try Cluefolk.historyNextCursor(page(String(repeating: "x", count: 1025)), pageCount: 1, cursors: &cursors))
-    XCTAssertThrowsError(try Cluefolk.historyNextCursor(
-      ["conversations": [], "messages": "not-an-array", "nextCursor": ""], pageCount: 0, cursors: &cursors))
-  }
 }

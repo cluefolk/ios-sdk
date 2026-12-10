@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.1 — 2026-12-10
+
+- Complete sign-in without fetching the remaining conversation history pages.
+- Make support presentation and account switches report their native result consistently.
+- Renew the support token once when requests overlap and recover the realtime feed after a stalled connection.
+- Fetch the conversation list from the API and catch up messages received during the first history read.
+
 ## 0.4.0 — 2026-12-09
 
 - `openChat(category:message:from:)` (Objective-C `openChatWithCategory:message:from:`) replaces `openConversation(_:from:)`: it opens the player's chat, can preselect the category of a new conversation and fill in the message box. `open(from:)` opens the home screen; `openFromPush` opens the chat.
